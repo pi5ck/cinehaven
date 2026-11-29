@@ -132,6 +132,9 @@ class VideoView(Gtk.GLArea):
 
     # -- convenience --------------------------------------------------------
     def play(self, url, subs=(), start=None):
+        from . import sphere
+        from .health import SAFE_MODE
+        sphere.prepare(self.mpv, url, "no" if SAFE_MODE else "auto-safe")   # 360° camera clips: join lenses
         if start:
             self.mpv.loadfile(url, start=f"{start:.1f}")
         else:

@@ -1214,6 +1214,7 @@ class Window(Adw.ApplicationWindow):
         self.together_media = None
         self._stop_translation()
         self.video.stop()
+        sphere.prepare(self.video.mpv, None, self.doctor.default_hwdec)   # undo 360° lens joining
         if self.is_fullscreen():
             self.unfullscreen()
         self.root.set_visible_child_name("browse")
@@ -2519,9 +2520,9 @@ class Window(Adw.ApplicationWindow):
         except Exception:
             on = False
         if on:
-            if self.sphere.start():
-                self.video.mpv.show_text("360° video – drag to look around · arrows turn · "
-                                         "+/− zoom · R re-centre · O whole panorama", 6000)
+            if self.sphere.start(path):
+                self.video.mpv.show_text("360° video – drag to look around · arrows turn · +/− zoom · "
+                                         "R re-centre · O whole panorama · P tiny planet", 6000)
         else:
             self.sphere.stop()
         return False
@@ -2598,6 +2599,11 @@ class Window(Adw.ApplicationWindow):
             if k in ("o", "O"):
                 self.sphere.toggle_flat()
                 m.show_text("Whole panorama – press O to look around again" if self.sphere.flat
+                            else "360° view – drag to look around")
+                return True
+            if k in ("p", "P"):
+                self.sphere.toggle_planet()
+                m.show_text("Tiny planet – drag to spin it, P to go back" if self.sphere.output == sphere.PLANET
                             else "360° view – drag to look around")
                 return True
         acts = {
@@ -2786,6 +2792,9 @@ class Window(Adw.ApplicationWindow):
             if "127.0.0.1" in path or "localhost" in path:
                 return None, "This video is being converted on this computer and can't be sent to a TV yet"
             return path, ("application/x-mpegURL" if ".m3u8" in path else "video/mp4")
+        if sphere.is_camera_file(path):
+            return None, ("This is a raw 360° camera recording – TVs can't show it. Open it in Orbit 360 "
+                          "and export a 360° video or a video of the view first.")
         if os.path.isfile(path):
             return cast.files.share(path), cast.mime_for(path)
         return None, "This video can't be sent to a TV"

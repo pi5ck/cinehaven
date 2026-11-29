@@ -13,7 +13,7 @@ from . import DATA_DIR, DOWNLOAD_DIR
 
 INDEX = os.path.join(DATA_DIR, "local.json")
 THUMBS = os.path.join(DATA_DIR, "thumbs")
-EXTS = {".mp4", ".m4v", ".mkv", ".webm", ".avi", ".mov", ".wmv", ".flv", ".mpg", ".mpeg",
+EXTS = {".insv", ".mp4", ".m4v", ".mkv", ".webm", ".avi", ".mov", ".wmv", ".flv", ".mpg", ".mpeg",
         ".ts", ".m2ts", ".mts", ".vob", ".ogv", ".3gp", ".divx", ".rmvb", ".asf"}
 MIN_SIZE = 20 * 1024 * 1024
 DISK_FS = {"ext4", "ext3", "ext2", "ntfs", "ntfs3", "fuseblk", "exfat", "vfat", "btrfs", "xfs",
@@ -34,6 +34,8 @@ TAGS = re.compile(r"\b(2160p|1080p|720p|576p|480p|4k|uhd|hdr|blu-?ray|brrip|bdri
 CAMERA = re.compile(r"^(dsc|img|vid|mov|mvi|gopr|gx|pxl|dji|clip|video)[_\-\s]?\d+", re.I)
 EPISODE = re.compile(r"\b[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})\b|\b(\d{1,2})x(\d{2})\b")
 PART = re.compile(r"\b(cd|disc|disk|part|pt)[ ._-]?(\d)\b", re.I)
+# Insta360 cameras: VID_<date>_<time>_<lens>_<n>.insv (5.7K: _00_ + _10_ file per lens; 4K: _00_ only)
+INSTA = re.compile(r"^VID_(\d{8})_(\d{6})_(\d\d)_(\d{3})$", re.I)
 GENERIC = re.compile(r"^(disc|disk|cd|part|movie|video|film|vts_\d+_\d+)[ ._-]?\d*$", re.I)
 
 
@@ -96,6 +98,16 @@ def parse(path, size=0):
     stem = os.path.splitext(os.path.basename(path))[0]
     kind = "movie"
     info = {"season": None, "episode": None, "part": None, "year": None}
+    im = INSTA.match(stem)
+    if im:
+        try:
+            when = time.strptime(im.group(1) + im.group(2), "%Y%m%d%H%M%S")
+            label = time.strftime("%-d %b %Y, %H:%M", when)
+        except ValueError:
+            label = stem
+        is360 = path.lower().endswith(".insv")
+        return dict(info, title=f"Insta360 · {label}" + ("" if is360 else " (flat)"), kind="home",
+                    year=int(im.group(1)[:4]), is360=is360)
     if CAMERA.match(stem):
         return dict(info, title=stem, kind="home")
     m = PART.search(stem)
@@ -235,6 +247,8 @@ def scan(progress=None, stop=lambda: False, known=None):
                         continue
                     if os.path.splitext(name)[1].lower() not in EXTS:
                         continue
+                    if insv_partner_of(e.path):
+                        continue                 # second lens of a 5.7K clip: shown with its _00_ file
                     st = e.stat()
                 except OSError:
                     continue
@@ -283,6 +297,44 @@ def load():
         return []
 
 
+def insv_partner_of(path):
+    """True for the _10_ (front lens) file of a two-file Insta360 recording whose _00_ file exists."""
+    name = os.path.basename(path)
+    if not name.lower().endswith(".insv") or "_10_" not in name:
+        return False
+    return os.path.exists(os.path.join(os.path.dirname(path), name.replace("_10_", "_00_", 1)))
+
+
+def insv_preview(path):
+    """The camera's small preview copy (LRV_…) of an Insta360 recording, if it is next to it."""
+    m = INSTA.match(os.path.splitext(os.path.basename(path))[0])
+    if not m:
+        return None
+    d = os.path.dirname(path)
+    for lens in ("11", "01", "00", "10"):
+        p = os.path.join(d, f"LRV_{m.group(1)}_{m.group(2)}_{lens}_{m.group(4)}.lrv")
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def _thumb_360(path, out):
+    """A normal-looking still of a 360° camera file (instead of two fisheye circles)."""
+    src, flt = path, "v360=input=dfisheye:output=flat:ih_fov=194:iv_fov=194:h_fov=100:v_fov=62:w=256:h=144"
+    lrv = insv_preview(path)
+    if lrv:
+        src = lrv
+    elif os.path.exists(path.replace("_00_", "_10_", 1)) and "_00_" in os.path.basename(path):
+        src = path.replace("_00_", "_10_", 1)          # 5.7K: the front lens alone
+        flt = "v360=input=fisheye:output=flat:ih_fov=194:iv_fov=194:h_fov=100:v_fov=62:w=256:h=144"
+    try:
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-ss", "3", "-i", src,
+                        "-frames:v", "1", "-vf", flt, "-q:v", "4", out], timeout=40, capture_output=True)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    return out if os.path.exists(out) and os.path.getsize(out) > 0 else None
+
+
 # ── thumbnails ────────────────────────────────────────────────────────────
 def thumbnail(path):
     """Path to a JPEG/PNG still for the video (GNOME's cache first, else ffmpeg)."""
@@ -298,6 +350,8 @@ def thumbnail(path):
         return out
     if not shutil.which("ffmpeg"):
         return None
+    if path.lower().endswith(".insv"):
+        return _thumb_360(path, out)
     for ss in ("420", "60", "3"):          # a few minutes in avoids black intro frames
         try:
             subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-ss", ss, "-i", path,

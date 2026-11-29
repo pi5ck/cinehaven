@@ -64,7 +64,7 @@ def apply_picture(m, on, out_height=None, level=2):
         vp = {}
     h = vp.get("h") or 0
     if not on:
-        m.glsl_shaders = []
+        m.glsl_shaders = _keep_360(m)
         _denoise(m, False)
         _restore_defaults(m)
         return
@@ -72,8 +72,17 @@ def apply_picture(m, on, out_height=None, level=2):
     m.cscale = "spline36"
     m.deband = True
     upscale = level >= 2 and h and (out_height or 1080) >= h * 1.3 and h <= 1080 and os.path.exists(SHADER)
-    m.glsl_shaders = [SHADER] if upscale else []
+    m.glsl_shaders = ([SHADER] if upscale else []) + _keep_360(m)
     _denoise(m, bool(level >= 2 and h and h <= 576))
+
+
+def _keep_360(m):
+    """The 360° view shader (sphere.py) must survive picture changes."""
+    from .sphere import SHADER_DIR
+    try:
+        return [s for s in (m.glsl_shaders or []) if s.startswith(SHADER_DIR)]
+    except Exception:
+        return []
 
 
 def _denoise(m, on):
