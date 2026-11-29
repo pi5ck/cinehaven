@@ -2741,24 +2741,55 @@ class Window(Adw.ApplicationWindow):
 
     # ── cast to a TV ─────────────────────────────────────────────────────
     def _build_cast_popover(self, mb):
+        """Finds the TVs, works out which one is closest (Bluetooth signal strength), then asks:
+        play on the closest TV, or on the Apple TV?"""
+        from . import nearby
         pop = Gtk.Popover()
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, margin_top=10, margin_bottom=10,
-                      margin_start=10, margin_end=10)
-        box.set_size_request(280, -1)
-        box.append(Gtk.Label(label="Play on a TV", xalign=0, css_classes=["heading"]))
-        status = Gtk.Label(label="Looking for TVs on your network…", xalign=0, wrap=True,
-                           css_classes=["dim-label", "caption"])
-        box.append(status)
-        lst = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        box.append(lst)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=12, margin_bottom=12,
+                      margin_start=12, margin_end=12)
+        box.set_size_request(320, -1)
+        head = Gtk.Label(label="Play on a TV", xalign=0, css_classes=["title-4"])
+        box.append(head)
+        spin_row = Gtk.Box(spacing=8)
+        spin = Gtk.Spinner(spinning=True)
+        status = Gtk.Label(label="Finding the TV closest to you…", xalign=0, wrap=True,
+                           css_classes=["dim-label"])
+        spin_row.append(spin)
+        spin_row.append(status)
+        box.append(spin_row)
+        choices = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.append(choices)
         if self.cast_dev:
-            stop = Gtk.Button(label=f"Stop casting to {self.cast_dev.name}", css_classes=["flat"])
+            stop = Gtk.Button(label=f"Stop playing on {self.cast_dev.name}", css_classes=["flat"])
             stop.connect("clicked", lambda *_: (pop.popdown(), self.stop_casting(resume_here=True)))
             box.append(stop)
         pop.set_child(box)
         mb.set_popover(pop)
 
-        def found(devs):
+        def pick(d):
+            pop.popdown()
+            if getattr(d, "blocked", False):
+                self._cast_blocked_help(d)
+                return
+            self.settings["last_tv"] = d.name
+            save_settings(self.settings)
+            self.start_casting(d)
+
+        def big(icon, title, sub, d, suggested=False):
+            b = Gtk.Button(css_classes=["suggested-action"] if suggested else [])
+            row = Gtk.Box(spacing=10, margin_top=6, margin_bottom=6, margin_start=4, margin_end=4)
+            row.append(Gtk.Image(icon_name=icon, pixel_size=28))
+            txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            txt.append(Gtk.Label(label=title, xalign=0, css_classes=["heading"], wrap=True))
+            txt.append(Gtk.Label(label=sub, xalign=0, css_classes=["caption"], wrap=True))
+            row.append(txt)
+            b.set_child(row)
+            b.connect("clicked", lambda *_: pick(d))
+            return b
+
+        def found(res):
+            devs, (near, how) = res
+            spin.set_visible(False)
             if not devs:
                 status.set_label("No TVs found. Make sure the TV is on and on the same Wi-Fi. "
                                  "Apple TV and AirPlay TVs, Chromecast / Google TV, and DLNA smart TVs "
@@ -2766,18 +2797,55 @@ class Window(Adw.ApplicationWindow):
                                  + ("" if cast.chromecast_available() else
                                     " Chromecast needs the pychromecast package."))
                 return False
-            status.set_label("Pick a TV:")
-            for d in devs:
-                b = Gtk.Button(css_classes=["flat"])
-                if getattr(d, "blocked", False):
-                    b.set_child(Gtk.Label(label=f"🔒  {d.name}  ·  needs permission on the TV", xalign=0))
-                    b.connect("clicked", lambda _b, d=d: (pop.popdown(), self._cast_blocked_help(d)))
-                else:
-                    b.set_child(Gtk.Label(label=f"📺  {d.name}  ·  {d.kind}", xalign=0))
-                    b.connect("clicked", lambda _b, d=d: (pop.popdown(), self.start_casting(d)))
-                lst.append(b)
+            apple = [d for d in devs if d.kind == "AirPlay" and "appletv" in (getattr(d, "model", "") or "").lower()]
+            apple += [d for d in devs if d.kind == "AirPlay" and d not in apple]
+            shown = []
+            head.set_label("Where should it play?")
+            status.set_label("Pick one:")
+            if near:
+                why = {"bluetooth": "Closest TV – the one in this room",
+                       "remembered": "The TV you used last time",
+                       "only": "The TV on your network"}[how]
+                lock = "  ·  🔒 needs permission on the TV" if getattr(near, "blocked", False) else ""
+                choices.append(big("video-display-symbolic", nearby._tv_label(near.name), why + lock, near, True))
+                shown.append(near)
+            for d in apple[:2]:
+                choices.append(big("tv-symbolic" if Gtk.IconTheme.get_for_display(
+                    Gdk.Display.get_default()).has_icon("tv-symbolic") else "video-display-symbolic",
+                    "Apple TV – " + d.name if "appletv" in (getattr(d, "model", "") or "").lower() else d.name,
+                    "AirPlay", d, near is None))
+                shown.append(d)
+            if not near and not apple:
+                status.set_label("Couldn't tell which TV is closest (is Bluetooth on?). Pick one:")
+            rest = [d for d in devs if d not in shown]
+            if rest:
+                exp = Gtk.Expander(label=f"Other TVs ({len(rest)})", expanded=not near and not apple)
+                lst = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                for d in rest:
+                    b = Gtk.Button(css_classes=["flat"])
+                    if getattr(d, "blocked", False):
+                        b.set_child(Gtk.Label(label=f"🔒  {d.name}  ·  needs permission on the TV", xalign=0))
+                    else:
+                        b.set_child(Gtk.Label(label=f"📺  {nearby._tv_label(d.name)}  ·  {d.kind}", xalign=0))
+                    b.connect("clicked", lambda _b, d=d: pick(d))
+                    lst.append(b)
+                exp.set_child(lst)
+                choices.append(exp)
             return False
-        threading.Thread(target=lambda: GLib.idle_add(found, cast.discover(5)), daemon=True).start()
+
+        def work():
+            heard = {}
+            bt = threading.Thread(target=lambda: heard.update(nearby.bluetooth_rssi(6)), daemon=True)
+            bt.start()                             # listen for the TVs' Bluetooth while searching the network
+            devs = cast.discover(5)
+            bt.join(8)
+            try:
+                near = nearby.closest_tv(devs, self.settings.get("last_tv"), heard=heard)
+            except Exception as e:
+                health.log.info("Nearby: %s", e)
+                near = (None, None)
+            GLib.idle_add(found, (devs, near))
+        threading.Thread(target=work, daemon=True).start()
 
     def _cast_source(self):
         """-> (url, mime) the TV can fetch for what's playing, or (None, reason)."""

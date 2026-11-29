@@ -8,8 +8,9 @@ CineHaven's own implementation, using only the `cryptography` package:
     - PIN pairing when it asks for a code: the receiver shows a 4-digit code, the user types it
       into CineHaven once, and the keys are remembered.
   SRP-6a (3072-bit, SHA-512), Ed25519, X25519, ChaCha20-Poly1305 and HKDF-SHA512.
-* Control: the AirPlay video endpoints (/play, /rate, /scrub, /playback-info, /stop) over the
-  encrypted connection. The receiver fetches the video itself from CineHaven's file server.
+* Control: Apple TVs on tvOS 18+ take videos through the AirPlay 2 play queue (airplay_queue.py);
+  older receivers through the classic video endpoints (/play, /rate, /scrub, /playback-info, /stop),
+  both over the encrypted connection. The receiver fetches the video itself from CineHaven's file server.
 """
 import hashlib
 import json
@@ -141,7 +142,11 @@ class Connection:
 
     def __init__(self, host, port):
         self.host, self.port = host, port
-        self.sock = socket.create_connection((host, port), timeout=10)
+        from .cast import lan_iface_for, _bind_dev
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        _bind_dev(self.sock, lan_iface_for(host)[0])   # over the home Wi-Fi, never through a VPN
+        self.sock.settimeout(10)
+        self.sock.connect((host, port))
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.out_key = self.in_key = None
         self.out_n = self.in_n = 0
@@ -184,14 +189,18 @@ class Connection:
             self.in_n += 1
             self.plain += self.in_key.decrypt(nonce, body, aad)
 
-    def request(self, method, path, body=b"", ctype=None, headers=None, timeout=15):
+    def request(self, method, path, body=b"", ctype=None, headers=None, timeout=15, proto="HTTP/1.1"):
         with self.lock:
             self.sock.settimeout(timeout)
             h = {"Host": f"{self.host}:{self.port}", "User-Agent": USER_AGENT, "Content-Length": str(len(body))}
+            if proto.startswith("RTSP"):
+                del h["Host"]
+                self.cseq = getattr(self, "cseq", 0) + 1
+                h["CSeq"] = str(self.cseq)
             if ctype:
                 h["Content-Type"] = ctype
             h.update(headers or {})
-            req = f"{method} {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items()) + "\r\n"
+            req = f"{method} {path} {proto}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items()) + "\r\n"
             self._send(req.encode() + body)
             while b"\r\n\r\n" not in self.plain:
                 self._fill()
@@ -272,6 +281,7 @@ def pair_transient(conn):
     d = _post_tlv(conn, "/pair-setup", tlv((T_STATE, 3), (T_PUBKEY, A), (T_PROOF, M1)), HKP_TRANSIENT)
     if d.get(T_PROOF) != srp.M2:
         raise AuthFailed("receiver's proof didn't match")
+    conn.shared = srp.K
     conn.encrypt_with(_hkdf(srp.K, "Control-Salt", "Control-Write-Encryption-Key"),
                       _hkdf(srp.K, "Control-Salt", "Control-Read-Encryption-Key"))
 
@@ -326,6 +336,7 @@ def pair_verify(conn, device_id):
     sig = my_sk.sign(eph_pub + my_id.encode() + srv_pub)
     enc = ChaCha20Poly1305(key).encrypt(_nonce("PV-Msg03"), tlv((T_ID, my_id.encode()), (T_SIG, sig)), None)
     _post_tlv(conn, "/pair-verify", tlv((T_STATE, 3), (T_ENC, enc)), HKP_NORMAL)
+    conn.shared = shared
     conn.encrypt_with(_hkdf(shared, "Control-Salt", "Control-Write-Encryption-Key"),
                       _hkdf(shared, "Control-Salt", "Control-Read-Encryption-Key"))
 
@@ -349,6 +360,9 @@ class AirPlay:
         self.ask_pin = None              # set by the UI: callable() -> PIN string (or None to cancel)
         self._keepalive = None
         self._pair_lock = threading.Lock()
+        self.queue = None
+        self._queue_ok = None             # None: not tried yet
+        self._url = None
 
     def __repr__(self):
         return f"<AirPlay {self.name} ({self.model})>"
@@ -415,6 +429,46 @@ class AirPlay:
             return conn.request(method, path, body, ctype, {"X-Apple-Session-ID": self.session})
 
     def play(self, url, title="Video", mime="video/mp4", start=0, subtitle=None):
+        """tvOS 18+ Apple TVs: the play queue. Older receivers: the classic /play."""
+        self._url = url
+        if self._queue_ok is not False:
+            try:
+                self._play_queue(url, start)
+                self._queue_ok = True
+                return
+            except Exception as e:
+                log.info("AirPlay: play queue on %s didn't work (%s) – trying classic /play", self.name, e)
+                self._drop_queue()
+                if self._queue_ok:            # it worked before: don't silently switch methods
+                    raise
+                self._queue_ok = False
+                self.conn = None
+        self._play_classic(url, title, mime, start)
+
+    def _play_queue(self, url, start):
+        from .airplay_queue import QueueSession
+        self._drop_queue()
+        self.conn = None                       # a fresh, newly verified connection for the session
+        conn = self._connect()
+        q = QueueSession(conn)
+        q.start(url, start or 0)
+        self.queue = q
+        for _ in range(60):                    # wait until the receiver has actually started
+            if q.state.get("state") in ("playing", "paused"):
+                return
+            if q.state.get("state") == "stopped":
+                raise RuntimeError("the Apple TV couldn't play the video")
+            time.sleep(0.5)
+
+    def _drop_queue(self):
+        q, self.queue = getattr(self, "queue", None), None
+        if q:
+            try:
+                q.stop()
+            except Exception:
+                pass
+
+    def _play_classic(self, url, title="Video", mime="video/mp4", start=0):
         body = plistlib.dumps({"Content-Location": url, "Start-Position": 0.0,
                                "Start-Position-Seconds": float(start or 0),
                                "X-Apple-Session-ID": self.session, "uuid": self.session,
@@ -449,12 +503,18 @@ class AirPlay:
         threading.Thread(target=run, daemon=True).start()
 
     def pause(self):
+        if self.queue:
+            return self.queue.rate(0)
         self._req("POST", "/rate?value=0.000000")
 
     def resume(self):
+        if self.queue:
+            return self.queue.rate(1)
         self._req("POST", "/rate?value=1.000000")
 
     def seek(self, secs):
+        if self.queue:                    # the queue can't seek: start the video again at that point
+            return self._play_queue(self._url, max(0.0, float(secs)))
         self._req("POST", f"/scrub?position={max(0.0, float(secs)):.6f}")
 
     def volume(self, pct):
@@ -462,6 +522,12 @@ class AirPlay:
         pass
 
     def stop(self):
+        if self.queue:
+            self._drop_queue()
+            if self.conn:
+                self.conn.close()
+                self.conn = None
+            return
         if self._keepalive:
             self._keepalive.set()
             self._keepalive = None
@@ -473,6 +539,19 @@ class AirPlay:
                 self.conn = None
 
     def status(self):
+        if self.queue:
+            q = self.queue
+            info = q.info(4)
+            def cm(t):
+                if isinstance(t, dict) and t.get("timescale") and t.get("flags", 1) & 1:
+                    return t["value"] / t["timescale"]
+                return t if isinstance(t, (int, float)) else None
+            name = info.get("playbackState") or q.state.get("state", "loading")
+            state = {"playing": "PLAYING", "paused": "PAUSED", "loading": "BUFFERING"}.get(name, "STOPPED")
+            if q.state.get("state") == "stopped":
+                state = "STOPPED"
+            return {"state": state, "pos": cm(info.get("position") or info.get("elapsedTime")),
+                    "dur": cm(info.get("duration"))}
         st, _h_, data = self._req("GET", "/playback-info")
         if st != 200 or not data:
             return {"state": "?"}

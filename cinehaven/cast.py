@@ -6,12 +6,15 @@
   and control (SOAP) are plain HTTP.
 """
 import html
+import http.client
+import ipaddress
 import json
 import mimetypes
 import os
 import re
 import secrets
 import socket
+import subprocess
 import threading
 import time
 import urllib.error
@@ -52,6 +55,67 @@ def lan_ip():
         except OSError:
             pass
     return ip
+
+
+SO_BINDTODEVICE = 25
+
+
+def lan_iface_for(ip):
+    """(interface, our address) on the same home network as `ip`, e.g. ("wlo1", "192.168.50.75").
+
+    A VPN may claim the home network's addresses; traffic to the TV would then go through the VPN,
+    the TV would not recognise this computer and answer 401. So we talk over the real interface."""
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=5).stdout
+        target = ipaddress.ip_address(ip)
+    except Exception:
+        return None, None
+    for line in out.splitlines():
+        m = re.match(r"\d+:\s+(\S+)\s+inet\s+(\S+)", line)
+        if not m or m.group(1) == "lo":
+            continue
+        net = ipaddress.ip_interface(m.group(2))
+        if net.network.prefixlen < 32 and target in net.network:
+            return m.group(1), str(net.ip)
+    return None, None
+
+
+def _bind_dev(sock, iface):
+    if iface:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, iface.encode() + b"\0")
+        except OSError:
+            pass
+
+
+class _LanConn(http.client.HTTPConnection):
+    def connect(self):
+        try:
+            iface = lan_iface_for(self.host)[0]
+        except Exception:
+            iface = None
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        _bind_dev(self.sock, iface)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect((self.host, self.port))
+
+
+class _LanHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_LanConn, req)
+
+
+_opener = urllib.request.build_opener(_LanHandler)
+
+
+def urlopen(req, timeout=8):
+    """urllib's urlopen, but home-network addresses are reached over the home network interface."""
+    return _opener.open(req, timeout=timeout)
+
+
+def _home_iface():
+    ip = lan_ip()
+    return lan_iface_for(ip)[0] if not ip.startswith("127.") else None
 
 
 def mime_for(path):
@@ -137,7 +201,13 @@ class FileServer:
     def _start(self):
         if self.httpd:
             return
-        self.httpd = ThreadingHTTPServer(("0.0.0.0", 0), _Files)
+        iface = _home_iface()
+
+        class S(ThreadingHTTPServer):
+            def server_bind(self):
+                _bind_dev(self.socket, iface)      # answer TVs over the home network, not a VPN
+                super().server_bind()
+        self.httpd = S(("0.0.0.0", 0), _Files)
         self.httpd.daemon_threads = True
         self.httpd.shared = {}
         self.httpd.folders = {}
@@ -198,7 +268,7 @@ class DLNA(Device):
                f'<u:{action} xmlns:u="{service}">{body}</u:{action}></s:Body></s:Envelope>')
         req = urllib.request.Request(url, env.encode(), {"Content-Type": 'text/xml; charset="utf-8"',
                                                          "SOAPAction": f'"{service}#{action}"'})
-        with urllib.request.urlopen(req, timeout=8) as r:
+        with urlopen(req, timeout=8) as r:
             return r.read().decode("utf-8", "replace")
 
     def _avt(self, action, *args):
@@ -324,10 +394,13 @@ def _discover_dlna(timeout=4):
         ip = lan_ip()
         if not ip.startswith("127."):
             s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
-        for _ in range(2):
-            s.sendto(msg, SSDP)
+        s.sendto(msg, SSDP)
         end = time.time() + timeout
+        resend = [time.time() + 1, time.time() + 2.5]   # TVs miss a single multicast now and then
         while time.time() < end:
+            if resend and time.time() >= resend[0]:
+                resend.pop(0)
+                s.sendto(msg, SSDP)
             try:
                 data, _addr = s.recvfrom(4096)
             except socket.timeout:
@@ -366,7 +439,7 @@ class BlockedTV(Device):
 def _tv_name(host):
     """Samsung TVs tell their name on :8001 even while DLNA is locked."""
     try:
-        with urllib.request.urlopen(f"http://{host}:8001/api/v2/", timeout=3) as r:
+        with urlopen(f"http://{host}:8001/api/v2/", timeout=3) as r:
             d = json.loads(r.read().decode()).get("device", {})
         return d.get("name") or None
     except Exception:
@@ -374,7 +447,7 @@ def _tv_name(host):
 
 
 def _dlna_device(location):
-    with urllib.request.urlopen(location, timeout=5) as r:
+    with urlopen(location, timeout=5) as r:
         root = ET.fromstring(r.read())
     ns = {"d": "urn:schemas-upnp-org:device-1-0"}
     dev = root.find(".//d:device", ns)
