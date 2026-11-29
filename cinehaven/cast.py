@@ -140,6 +140,12 @@ class _Files(BaseHTTPRequestHandler):
     def _serve(self, head):
         url_path = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
         path = self.server.shared.get(url_path)
+        if isinstance(path, str) and path.startswith(("http://", "https://")):
+            self.send_response(302)                 # the fixed TV link points at an online stream
+            self.send_header("Location", path)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if path is None:                          # a file inside a shared folder (HLS segments)
             for prefix, folder in self.server.folders.items():
                 if url_path.startswith(prefix):
@@ -149,6 +155,10 @@ class _Files(BaseHTTPRequestHandler):
                     break
         if not path or not os.path.isfile(path):
             self.send_error(404)
+            return
+        grow = getattr(self.server, "growing", {}).get(path)
+        if grow is not None and not grow():
+            self._serve_growing(path, head)
             return
         size = os.path.getsize(path)
         start, end = 0, size - 1
@@ -178,25 +188,62 @@ class _Files(BaseHTTPRequestHandler):
         self.end_headers()
         if head:
             return
+        prog = getattr(self.server, "progress", None)
         try:
             with open(path, "rb") as f:
                 f.seek(start)
                 left = end - start + 1
+                at = start
                 while left > 0:
                     chunk = f.read(min(256 * 1024, left))
                     if not chunk:
                         break
                     self.wfile.write(chunk)
                     left -= len(chunk)
-        except (BrokenPipeError, ConnectionResetError):
+                    at += len(chunk)
+                    if prog is not None and at < size * 0.995:   # skip peeks at the file's end
+                        prog[path] = (at, size, time.time())
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _serve_growing(self, path, head):
+        """A copy that's still being made: send what exists, then keep sending as it grows."""
+        grow = self.server.growing[path]
+        self.send_response(200)
+        self.send_header("Content-Type", mime_for(path))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        if head:
+            return
+        try:
+            with open(path, "rb") as f:
+                idle = 0
+                while True:
+                    chunk = f.read(256 * 1024)
+                    if chunk:
+                        self.wfile.write(chunk)
+                        idle = 0
+                        continue
+                    if grow():                       # finished: send the last bytes and end
+                        rest = f.read()
+                        if rest:
+                            self.wfile.write(rest)
+                        break
+                    idle += 1
+                    if idle > 600:                   # nothing new for 5 minutes – give up
+                        break
+                    time.sleep(0.5)
+        except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
 
 class FileServer:
     """Shares chosen files on the LAN under unguessable addresses."""
 
-    def __init__(self):
+    def __init__(self, port=0):
         self.httpd = None
+        self.want_port = port
 
     def _start(self):
         if self.httpd:
@@ -207,7 +254,18 @@ class FileServer:
             def server_bind(self):
                 _bind_dev(self.socket, iface)      # answer TVs over the home network, not a VPN
                 super().server_bind()
-        self.httpd = S(("0.0.0.0", 0), _Files)
+        httpd = None
+        for port in ([self.want_port + i for i in range(10)] if self.want_port else []):
+            try:
+                httpd = S(("0.0.0.0", port), _Files)
+                break
+            except OSError:
+                continue
+        if httpd is None:
+            httpd = S(("0.0.0.0", 0), _Files)
+        self.httpd = httpd
+        self.httpd.growing = {}
+        self.httpd.progress = {}
         self.httpd.daemon_threads = True
         self.httpd.shared = {}
         self.httpd.folders = {}
@@ -240,6 +298,252 @@ class FileServer:
 
 
 files = FileServer()
+tv_link = FileServer(port=8765)      # the one fixed address typed into a TV app (VLC) once
+TV_LINK_PATH = "/tv"
+
+
+def share_tv_link(source, growing=None):
+    """Serve `source` (a file, or an online URL) at the fixed TV link -> that link.
+    `growing`: callable -> True once a copy that's still being made is finished."""
+    tv_link._start()
+    tv_link.httpd.shared.clear()
+    tv_link.httpd.folders.clear()
+    tv_link.httpd.growing.clear()
+    tv_link.httpd.progress.clear()
+    tv_link.httpd.shared[TV_LINK_PATH] = source
+    if growing is not None:
+        tv_link.httpd.growing[source] = growing
+    return f"http://{lan_ip()}:{tv_link.httpd.server_address[1]}{TV_LINK_PATH}"
+
+
+def tv_link_position(duration):
+    """Roughly where the TV is in the film (seconds), from how far it has read the file.
+    The TV reads a little ahead, so this errs about a minute early. None if unknown."""
+    if not tv_link.httpd or not duration:
+        return None
+    best = None
+    for at, size, _t in tv_link.httpd.progress.values():
+        if size and at < size * 0.995:               # ignore the peek at the file's end
+            best = max(best or 0, at / size * duration)
+    return None if best is None else max(0, best - 60)
+
+
+# ── weak Wi-Fi: a smaller copy that keeps every audio and subtitle track ──
+def wifi_quality():
+    """-> dict(signal=dBm, rate=Mbit/s, iface=...) for the Wi-Fi in use, or None (wired/unknown)."""
+    import subprocess
+    iface = _lan_iface()
+    if not iface:
+        return None
+    try:
+        out = subprocess.run(["iw", "dev", iface, "link"], capture_output=True, text=True,
+                             timeout=5).stdout
+    except Exception:
+        return None
+    if "Connected" not in out:
+        return None
+    sig = re.search(r"signal:\s*(-?\d+)", out)
+    rate = re.search(r"tx bitrate:\s*([\d.]+)", out) or re.search(r"rx bitrate:\s*([\d.]+)", out)
+    return {"iface": iface, "signal": int(sig.group(1)) if sig else None,
+            "rate": float(rate.group(1)) if rate else None}
+
+
+def film_mbps(path, info=None):
+    try:
+        dur = float(((info or {}).get("format") or {}).get("duration") or 0)
+        if not dur:
+            from . import fixvideo
+            dur = float(((fixvideo.probe(path) or {}).get("format") or {}).get("duration") or 0)
+        return os.path.getsize(path) * 8 / dur / 1e6 if dur else None
+    except Exception:
+        return None
+
+
+SMALL_MBPS = 2.8          # what the smaller copy needs (720p video + stereo sound)
+
+
+def wifi_too_weak(path, info=None):
+    """-> a short reason if this Wi-Fi probably can't keep up with the film, else None."""
+    q = wifi_quality()
+    if not q:
+        return None
+    need = film_mbps(path, info)
+    if not need or need <= SMALL_MBPS * 1.2:
+        return None                                   # already small – a copy wouldn't help
+    sig, rate = q.get("signal"), q.get("rate")
+    if (sig is not None and sig <= -78) or (rate and need > rate * 0.3):
+        return (f"The Wi-Fi signal here is weak ({sig} dBm, {rate or '?'} Mbit/s) and this film needs "
+                f"about {need:.0f} Mbit/s.")
+    return None
+
+
+def _other_drives():
+    """Writable folders on other mounted drives (most free space first)."""
+    import getpass
+    import shutil
+    user = getpass.getuser()
+    roots = []
+    for base in ("/mnt", "/media", f"/media/{user}", f"/run/media/{user}"):
+        try:
+            for n in os.listdir(base):
+                d = os.path.join(base, n)
+                if os.path.ismount(d) and os.access(d, os.W_OK):
+                    roots.append(os.path.join(d, ".cinehaven-tv"))
+        except OSError:
+            continue
+
+    def free(d):
+        try:
+            return shutil.disk_usage(os.path.dirname(d)).free
+        except OSError:
+            return 0
+    return sorted(set(roots), key=free, reverse=True)
+
+
+def _space_for(nbytes, near):
+    import shutil
+    for d in (os.path.dirname(near), TV_DIR, os.path.expanduser("~/Videos"), *_other_drives()):
+        try:
+            os.makedirs(d, exist_ok=True)
+            if os.access(d, os.W_OK) and shutil.disk_usage(d).free > nbytes * 1.3 + 2e9:
+                return d
+        except OSError:
+            continue
+    return None
+
+
+class SmallCopy:
+    """A 720p copy of a film from `start` seconds on, made while the TV already plays it.
+    Matroska keeps every audio track and subtitle, and VLC plays it as it grows."""
+
+    def __init__(self, path, start=0):
+        self.path, self.start = path, max(0, int(start or 0))
+        self.out = None
+        self.proc = None
+
+    def done(self):
+        return self.proc is not None and self.proc.poll() is not None
+
+    def run(self):
+        """Start making the copy -> its path (playable within seconds). Raises if impossible."""
+        import subprocess
+        from . import fixvideo
+        tools, info = fixvideo.tools_for(self.path)
+        dur = float(((info or {}).get("format") or {}).get("duration") or 0)
+        need = (dur - self.start if dur else 3 * 3600) * SMALL_MBPS / 8 * 1e6
+        where = _space_for(need, self.path)
+        if not where:
+            raise RuntimeError("there's no room on any drive for a smaller copy")
+        stem = os.path.splitext(os.path.basename(self.path))[0]
+        self.out = os.path.join(where, f".{stem} - smaller copy for TV.mkv")
+        cmd = [tools[0], "-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
+        if self.start:
+            cmd += ["-ss", str(self.start)]
+        cmd += ["-i", self.path, "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
+                "-vf", "scale=w='min(1280,iw)':h=-2", "-c:v", "libx264", "-preset", "veryfast",
+                "-b:v", "2500k", "-maxrate", "3500k", "-bufsize", "7000k", "-pix_fmt", "yuv420p",
+                "-g", "96", "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-c:s", "copy",
+                "-f", "matroska", self.out]
+        log.info("Cast: making a smaller copy of %s from %ss in %s", stem, self.start, where)
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        t0 = time.time()
+        while time.time() - t0 < 60:                  # wait for the first few seconds of film
+            if self.proc.poll() is not None and self.proc.returncode != 0:
+                raise RuntimeError((self.proc.stderr.read() or b"").decode(errors="replace")[-300:])
+            if os.path.exists(self.out) and os.path.getsize(self.out) > 3_000_000:
+                return self.out
+            time.sleep(0.5)
+        raise RuntimeError("the smaller copy didn't start in time")
+
+    def stop(self, delete=True):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(5)
+        if delete and self.out:
+            try:
+                os.remove(self.out)
+            except OSError:
+                pass
+
+
+def _lan_iface():
+    ip = lan_ip()
+    try:
+        import subprocess
+        out = subprocess.run(["ip", "-o", "-4", "addr", "show"], capture_output=True, text=True,
+                             timeout=5).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) > 3 and parts[3].split("/")[0] == ip:
+                return parts[1]
+    except Exception:
+        pass
+    return None
+
+
+def ensure_lan_route(host):
+    """A VPN (WireGuard) can claim the home network's addresses, so the TV's replies vanish into
+    the tunnel. Send traffic for this one TV over Wi-Fi/Ethernet instead. The route is temporary
+    (NetworkManager drops it when the connection restarts) and changes nothing else."""
+    import subprocess
+    if not host or not re.match(r"^\d+\.\d+\.\d+\.\d+$", host):
+        return False
+    try:
+        cur = subprocess.run(["ip", "route", "get", host], capture_output=True, text=True,
+                             timeout=5).stdout
+    except Exception:
+        return False
+    iface = _lan_iface()
+    m = re.search(r"\bdev (\S+)", cur)
+    if not iface or not m or m.group(1) == iface:
+        return False
+    try:
+        r = subprocess.run(["nmcli", "device", "modify", iface, "+ipv4.routes", f"{host}/32"],
+                           capture_output=True, text=True, timeout=15)
+        log.info("Cast: routed %s over %s instead of %s (%s)", host, iface, m.group(1),
+                 (r.stdout or r.stderr).strip())
+        return r.returncode == 0
+    except Exception as e:
+        log.info("Cast: couldn't add a route for %s: %s", host, e)
+        return False
+
+
+class AppleTVApp:
+    """An Apple TV that plays from CineHaven's fixed link in the free VLC app.
+    tvOS won't let non-Apple senders start AirPlay video reliably, but VLC on the Apple TV
+    streams from this computer perfectly – the user selects the link in VLC once."""
+    kind = "VLC app"
+    controls = False
+
+    def __init__(self, name, host):
+        self.name, self.host = name, host
+        self.url = None
+
+    def __repr__(self):
+        return f"<AppleTVApp {self.name} {self.host}>"
+
+    def play(self, url, title="Video", mime="video/mp4", start=0, subtitle=None):
+        self.url = url
+
+    def pause(self):
+        pass
+
+    def resume(self):
+        pass
+
+    def seek(self, secs):
+        pass
+
+    def volume(self, pct):
+        pass
+
+    def status(self):
+        return {}
+
+    def stop(self):
+        if tv_link.httpd:
+            tv_link.httpd.shared.clear()
+            tv_link.httpd.growing.clear()
 
 
 # ── devices ──────────────────────────────────────────────────────────────
@@ -553,7 +857,11 @@ def discover(timeout=5):
     def airplay_():
         try:
             from . import airplay
-            found.extend(airplay.discover(timeout - 1))
+            aps = airplay.discover(timeout + 1)
+            found.extend(aps)
+            for a in aps:
+                if (a.model or "").startswith("AppleTV"):
+                    found.append(AppleTVApp(a.name, a.host))
         except Exception as e:
             log.info("Cast: AirPlay discovery failed: %s", e)
 
@@ -575,10 +883,11 @@ def discover(timeout=5):
         t.start()
         threads.append(t)
     for t in threads:
-        t.join(timeout + 3)
+        t.join(timeout + 5)
     seen, out = set(), []
     for d in found:
-        if d.name not in seen:
-            seen.add(d.name)
+        key = (d.name, isinstance(d, AppleTVApp))   # an Apple TV is listed for AirPlay and for VLC
+        if key not in seen:
+            seen.add(key)
             out.append(d)
     return sorted(out, key=lambda d: d.name.lower())

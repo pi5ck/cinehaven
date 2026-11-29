@@ -612,6 +612,12 @@ class Window(Adw.ApplicationWindow):
         self.cast_sub = Gtk.Label(css_classes=["dim-label"], wrap=True, max_width_chars=48,
                                   justify=Gtk.Justification.CENTER)
         cb.append(self.cast_sub)
+        self.cast_small_btn = Gtk.Button(label="Stuttering? Switch to a smaller copy", css_classes=["pill"],
+                                         halign=Gtk.Align.CENTER, visible=False,
+                                         tooltip_text="Makes a lighter 720p copy from where the TV is now, "
+                                                      "keeping every soundtrack and subtitle")
+        self.cast_small_btn.connect("clicked", lambda *_: self._vlc_switch_small())
+        cb.append(self.cast_small_btn)
         stopc = Gtk.Button(label="Stop casting – watch here", css_classes=["pill"], halign=Gtk.Align.CENTER)
         stopc.connect("clicked", lambda *_: self.stop_casting(resume_here=True))
         cb.append(stopc)
@@ -2815,6 +2821,10 @@ class Window(Adw.ApplicationWindow):
                     "Apple TV – " + d.name if "appletv" in (getattr(d, "model", "") or "").lower() else d.name,
                     "AirPlay", d, near is None))
                 shown.append(d)
+            for d in [d for d in devs if d.kind == "VLC app"][:1]:
+                choices.append(big("video-display-symbolic", "Apple TV – " + d.name + " (VLC app)",
+                                   "Most reliable on Apple TV: open VLC → Network Stream", d, False))
+                shown.append(d)
             if not near and not apple:
                 status.set_label("Couldn't tell which TV is closest (is Bluetooth on?). Pick one:")
             rest = [d for d in devs if d not in shown]
@@ -2826,7 +2836,8 @@ class Window(Adw.ApplicationWindow):
                     if getattr(d, "blocked", False):
                         b.set_child(Gtk.Label(label=f"🔒  {d.name}  ·  needs permission on the TV", xalign=0))
                     else:
-                        b.set_child(Gtk.Label(label=f"📺  {nearby._tv_label(d.name)}  ·  {d.kind}", xalign=0))
+                        kind = "Apple TV VLC app" if d.kind == "VLC app" else d.kind
+                        b.set_child(Gtk.Label(label=f"📺  {nearby._tv_label(d.name)}  ·  {kind}", xalign=0))
                     b.connect("clicked", lambda _b, d=d: pick(d))
                     lst.append(b)
                 exp.set_child(lst)
@@ -2880,6 +2891,11 @@ class Window(Adw.ApplicationWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def start_casting(self, dev):
+        if getattr(dev, "kind", "") == "VLC app":
+            self._cast_vlc(dev)
+            return
+        if getattr(dev, "host", None):
+            threading.Thread(target=cast.ensure_lan_route, args=(dev.host,), daemon=True).start()
         url, mime = self._cast_source()
         if not url:
             self.toast(mime)
@@ -2960,6 +2976,197 @@ class Window(Adw.ApplicationWindow):
                 health.log.info("Cast to %s failed: %s", dev.name, e)
                 GLib.idle_add(done, e)
         threading.Thread(target=work, daemon=True).start()
+
+    def _keep_awake(self, on, why=""):
+        """Stop the laptop sleeping (also with the lid shut) while a TV streams from it."""
+        p = getattr(self, "_awake_proc", None)
+        if p and p.poll() is None:
+            if on:
+                return
+            p.terminate()
+            self._awake_proc = None
+        if on:
+            try:
+                self._awake_proc = subprocess.Popen(
+                    ["systemd-inhibit", "--what=sleep:idle:handle-lid-switch", "--who=CineHaven",
+                     f"--why={why or 'A TV is playing from this computer'}", "--mode=block",
+                     "sleep", "infinity"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception as e:
+                health.log.info("Cast: couldn't keep the computer awake: %s", e)
+
+    def _cast_vlc(self, dev):
+        """Apple TV via its VLC app: serve what's playing at one fixed link VLC remembers."""
+        m = self.video.mpv
+        try:
+            path = m.path
+        except Exception:
+            path = None
+        if not path:
+            self.toast("Nothing is playing")
+            return
+        if path.startswith(("http://", "https://")):
+            if "127.0.0.1" in path or "localhost" in path:
+                self.toast("This video is being converted on this computer and can't be sent to a TV yet")
+                return
+            source = path
+        elif sphere.is_camera_file(path):
+            self.toast("Raw 360° camera recordings can't be shown on a TV – export a video in Orbit 360 first")
+            return
+        elif os.path.isfile(path):
+            source = path
+        else:
+            self.toast("This video can't be sent to a TV")
+            return
+        if self.cast_dev and self.cast_dev is not dev:
+            old = self.cast_dev
+            self._cast_do(old.stop)
+        self._stop_tv_copies()
+        pos = m.time_pos or 0
+        dur = m.duration
+        m.pause = True
+        self.cast_dev = dev
+        self._cast_offset = 0
+        self._cast_playing = False                  # VLC is driven by the Apple TV remote
+        self._cast_status = {"state": "PAUSED", "pos": pos, "dur": dur}
+        self._vlc = {"dev": dev, "source": source, "dur": dur, "small": None, "offset": 0}
+        self.cast_lbl.set_label(f"Ready for {dev.name} (VLC)")
+        self.cast_sub.set_label("Getting ready…")
+        self.cast_box.set_visible(True)
+        self.buf_box.set_visible(False)
+        self.skip_btn.set_visible(False)
+        self.next_btn.set_visible(False)
+        self.cast_small_btn.set_visible(False)
+        self._keep_awake(True, f"Playing on {dev.name}")
+        threading.Thread(target=cast.ensure_lan_route, args=(dev.host,), daemon=True).start()
+        is_file = not source.startswith(("http://", "https://"))
+
+        def check():
+            why = cast.wifi_too_weak(source) if is_file else None
+            GLib.idle_add(ask, why)
+
+        def ask(why):
+            if self.cast_dev is not dev:
+                return False
+            if not why:
+                self._vlc_publish(source, pos)
+                return False
+            d = Adw.AlertDialog(
+                heading="Weak Wi-Fi",
+                body=why + "\n\nIt will probably stutter. CineHaven can play a smaller 720p copy "
+                           "instead – it starts in a few seconds and keeps every soundtrack and "
+                           "subtitle. Moving this computer closer to the router helps too.")
+            d.add_response("original", "Play the original")
+            d.add_response("small", "Play a smaller copy")
+            d.set_response_appearance("small", Adw.ResponseAppearance.SUGGESTED)
+            d.set_default_response("small")
+            answered = []
+
+            def resp(_d, r):
+                if answered:
+                    return
+                answered.append(r)
+                if r == "small":
+                    self._vlc_make_small(pos)
+                else:
+                    self._vlc_publish(source, pos)
+            d.connect("response", resp)
+            d.present(self)
+            return False
+        threading.Thread(target=check, daemon=True).start()
+
+    def _stop_tv_copies(self):
+        if self._tv_stream:
+            self._tv_stream.stop()
+            self._tv_stream = None
+        v = getattr(self, "_vlc", None)
+        if v and v.get("small"):
+            v["small"].stop()
+            v["small"] = None
+
+    def _vlc_publish(self, source, pos, growing=None, offset=0, switched=False):
+        """Put `source` on the fixed TV link and tell the user what to do in VLC."""
+        v = getattr(self, "_vlc", None)
+        if not v or self.cast_dev is not v["dev"]:
+            return
+        dev = v["dev"]
+        v["offset"] = offset
+        link = cast.share_tv_link(source, growing=growing)
+        dev.play(link)
+        is_file = not source.startswith(("http://", "https://"))
+        self.cast_small_btn.set_visible(is_file and not v.get("small"))
+        self.cast_sub.set_label(f"In VLC on the Apple TV: Network Stream → {link}. "
+                                "Use the Apple TV remote to pause, skip, and pick subtitles.")
+        mins = int((pos - offset) // 60)
+        if switched:
+            body = (f"The smaller copy is ready and starts about {fmt_time(offset)} into the film.\n\n"
+                    "On the Apple TV, press Back in VLC, then pick the same address again:\n\n"
+                    f"{link}")
+            heading = "Switched to a smaller copy"
+        else:
+            resume = ""
+            if offset:
+                resume = f"\n\nThis copy starts {fmt_time(offset)} into the film."
+            elif mins >= 2:
+                resume = (f"\n\nYou were {mins} min in – in VLC, click the remote and swipe "
+                          "to get back there.")
+            body = ("On the Apple TV:\n"
+                    "1. Open VLC (free in the App Store).\n"
+                    "2. Choose Network Stream at the top.\n"
+                    "3. Pick this address from the list, or type it the first time:\n\n"
+                    f"{link}\n\n"
+                    "This one address always plays whatever CineHaven is sending, so next time just "
+                    "pick it from VLC's list. Subtitles and soundtracks: swipe down while it plays.\n\n"
+                    "Keep this computer on and on Wi-Fi while you watch – it won't go to sleep, "
+                    "even with the lid shut." + resume)
+            heading = f"Watch on {dev.name}"
+        d = Adw.AlertDialog(heading=heading, body=body)
+        if hasattr(d, "set_body_selectable"):
+            d.set_body_selectable(True)
+        d.add_response("ok", "OK")
+        d.present(self)
+
+    def _vlc_make_small(self, start, switched=False):
+        v = getattr(self, "_vlc", None)
+        if not v:
+            return
+        dev = v["dev"]
+        self.cast_sub.set_label("Making a smaller copy – about 10 seconds…")
+        self.cast_small_btn.set_visible(False)
+        if v.get("small"):
+            v["small"].stop()
+        sc = cast.SmallCopy(v["source"], start)
+        v["small"] = sc
+
+        def work():
+            try:
+                out = sc.run()
+                GLib.idle_add(lambda: (self.cast_dev is dev and v.get("small") is sc and self._vlc_publish(
+                    out, start, growing=sc.done, offset=sc.start, switched=switched)) and False)
+            except Exception as e:
+                health.log.info("Cast: smaller copy failed: %s", e)
+                v["small"] = None
+
+                def fail():
+                    if self.cast_dev is not dev:
+                        return False
+                    self.toast(f"Couldn't make a smaller copy: {e}")
+                    if not switched:
+                        self._vlc_publish(v["source"], start)
+                    else:
+                        self.cast_small_btn.set_visible(True)
+                    return False
+                GLib.idle_add(fail)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _vlc_switch_small(self):
+        """The TV is stuttering: continue from where it is, in a lighter copy."""
+        v = getattr(self, "_vlc", None)
+        if not v or self.cast_dev is not v["dev"]:
+            return
+        at = cast.tv_link_position(v["dur"])
+        if at is None:
+            at = self._cast_status.get("pos") or 0
+        self._vlc_make_small(v["offset"] + at, switched=True)
 
     def _cast_seek(self, pos):
         """Seek on the TV (positions there start where a prepared copy began)."""
@@ -3068,6 +3275,9 @@ class Window(Adw.ApplicationWindow):
             self._tv_stream.stop()
             self._tv_stream = None
         cast.files.stop()
+        self._stop_tv_copies()
+        self.cast_small_btn.set_visible(False)
+        self._keep_awake(False)
         if resume_here:
             try:
                 if pos:
@@ -3972,6 +4182,9 @@ class Window(Adw.ApplicationWindow):
             except Exception:
                 pass
         cast.files.stop()
+        self._stop_tv_copies()
+        cast.tv_link.stop()
+        self._keep_awake(False)
         self.remote.stop()
         self.mpris.stop()
         self._remember_position()
