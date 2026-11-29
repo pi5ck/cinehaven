@@ -886,14 +886,31 @@ class DLNA(Device):
         self._avt("SetAVTransportURI", ("CurrentURI", url), ("CurrentURIMetaData", meta))
         self._avt("Play", ("Speed", 1))
         if start and start > 5:
-            for _ in range(10):                   # TVs only accept a seek once playback has begun
-                time.sleep(1)
+            self._seek_when_playing(start)
+
+    def _seek_when_playing(self, start, wait=90):
+        """TVs only accept a seek once playback has begun (The Freestyle takes ~35 s to start), and
+        may refuse it with UPnP error 701 "Transition not available" just after – so keep trying
+        until the TV reports a position near `start`."""
+        t0, last_try = time.time(), 0
+        while time.time() - t0 < wait:
+            time.sleep(1)
+            try:
+                s = self.status()
+            except Exception:
+                continue
+            if s.get("state") != "PLAYING":
+                continue
+            if s.get("pos") is not None and abs(s["pos"] - start) < 20:
+                return True
+            if time.time() - last_try >= 5:
+                last_try = time.time()
                 try:
-                    if self.status().get("state") == "PLAYING":
-                        self.seek(start)
-                        break
-                except Exception:
-                    continue
+                    self.seek(start)
+                except Exception as e:
+                    log.info("Cast: %s refused the seek (%s) – trying again", self.name, e)
+        log.info("Cast: %s didn't jump to %.0f s", self.name, start)
+        return False
 
     def pause(self):
         self._avt("Pause")
@@ -1083,6 +1100,148 @@ def needs_conversion(info, kind):
          and not (st.get("disposition") or {}).get("attached_pic")]
     a = [st.get("codec_name") for st in info.get("streams", []) if st.get("codec_type") == "audio"]
     return not (fmt in fmts and (not v or v[0] in vcodecs) and (not a or a[0] in acodecs))
+
+
+# ── DLNA TVs (Samsung etc.): give them a plain, quick-start MP4 ──────────
+# Samsung's DLNA player often sits at 0:00 on MKV files (seen on The Freestyle with an
+# H.264/AAC MKV), and on MP4s whose index ("moov") is at the end. Repackaging into an MP4
+# with the index at the front – no re-encoding – fixes it and takes ~1 min per film.
+DLNA_COPY_V = {"h264", "hevc"}
+DLNA_COPY_A = {"aac", "ac3", "eac3", "mp3"}
+DLNA_MP4_SUBDIR = ".cinehaven-tv"           # hidden, so My Videos doesn't list the copies
+DLNA_MP4_KEEP = 3                           # newest copies kept; older ones are deleted
+DLNA_MP4_INDEX = os.path.join(DATA_DIR, "dlna-mp4.json")
+
+
+def _moov_at_end(path):
+    """True if an MP4's index comes after its media data (TVs must then fetch the end first)."""
+    try:
+        with open(path, "rb") as f:
+            pos, size = 0, os.path.getsize(path)
+            while pos + 8 <= size:
+                f.seek(pos)
+                hdr = f.read(16)
+                n, kind = int.from_bytes(hdr[:4], "big"), hdr[4:8]
+                if n == 1:
+                    n = int.from_bytes(hdr[8:16], "big")
+                elif n == 0:
+                    n = size - pos
+                if kind == b"moov":
+                    return False
+                if kind == b"mdat":
+                    return True
+                if n < 8:
+                    return False
+                pos += n
+    except OSError:
+        pass
+    return False
+
+
+def dlna_mp4_needed(info, path):
+    """Whether to repackage `path` as a quick-start MP4 before sending it to a DLNA TV."""
+    if not info or not path:
+        return False
+    streams = info.get("streams", [])
+    v = next((s for s in streams if s.get("codec_type") == "video"
+              and not (s.get("disposition") or {}).get("attached_pic")), None)
+    a = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if v is None or v.get("codec_name") not in DLNA_COPY_V:
+        return False                       # would need a full re-encode – let the TV try the file
+    fmt = (info.get("format") or {}).get("format_name", "")
+    if "mp4" in fmt.split(",") and (a is None or a.get("codec_name") in DLNA_COPY_A):
+        return _moov_at_end(path)
+    return True
+
+
+class DlnaMP4:
+    """A quick-start MP4 copy of a video for a DLNA TV (video copied, audio copied or made AAC)."""
+
+    def __init__(self, path, info=None):
+        self.path, self.info = path, info or {}
+        self.proc = None
+        self.out = self._out_path()
+
+    def _out_path(self):
+        stem = os.path.splitext(os.path.basename(self.path))[0]
+        st = os.stat(self.path)
+        name = f"{stem}.{int(st.st_size)}.tv.mp4"
+        here = os.path.join(os.path.dirname(os.path.abspath(self.path)), DLNA_MP4_SUBDIR)
+        try:
+            os.makedirs(here, exist_ok=True)
+            free = os.statvfs(here)
+            if os.access(here, os.W_OK) and free.f_bavail * free.f_frsize > st.st_size * 1.1 + 2e8:
+                return os.path.join(here, name)
+        except OSError:
+            pass
+        alt = os.path.join(DATA_DIR, "dlna-mp4")
+        os.makedirs(alt, exist_ok=True)
+        return os.path.join(alt, name)
+
+    def ready(self):
+        try:
+            return os.path.getmtime(self.out) >= os.path.getmtime(self.path)
+        except OSError:
+            return False
+
+    def make(self, progress=None):
+        """Build the copy (or reuse an earlier one) -> its path. progress(0..1) while working."""
+        if self.ready():
+            self._remember()
+            return self.out
+        from . import fixvideo
+        tools, info = fixvideo.tools_for(self.path)
+        info = info or self.info
+        a = next((s for s in info.get("streams", []) if s.get("codec_type") == "audio"), None)
+        dur = float((info.get("format") or {}).get("duration") or 0)
+        part = self.out + ".part"
+        cmd = [tools[0], "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", self.path,
+               "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy"]
+        cmd += (["-c:a", "copy"] if a is None or a.get("codec_name") in DLNA_COPY_A else
+                ["-c:a", "aac", "-b:a", "192k", "-ac", "2"])
+        cmd += ["-movflags", "+faststart", "-f", "mp4", "-progress", "pipe:1", part]
+        log.info("Cast: making a TV-friendly MP4 of %s", os.path.basename(self.path))
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                     **({"creationflags": 0x08000000} if os.name == "nt" else {}))
+        for line in self.proc.stdout:
+            if progress and dur and line.startswith("out_time_us="):
+                try:
+                    progress(min(0.99, int(line.split("=", 1)[1]) / 1e6 / dur))
+                except ValueError:
+                    pass
+        err = self.proc.stderr.read()
+        if self.proc.wait() != 0 or not os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            raise RuntimeError("couldn't repackage the video for the TV: " + (err or "stopped")[-300:])
+        os.replace(part, self.out)
+        self._remember()
+        return self.out
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+
+    def _remember(self):
+        """Keep only the newest few copies – each one is as big as the film."""
+        try:
+            with open(DLNA_MP4_INDEX) as f:
+                known = [p for p in json.load(f) if p != self.out]
+        except (OSError, ValueError):
+            known = []
+        known.append(self.out)
+        for old in known[:-DLNA_MP4_KEEP]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+        try:
+            with open(DLNA_MP4_INDEX, "w") as f:
+                json.dump(known[-DLNA_MP4_KEEP:], f)
+        except OSError:
+            pass
 
 
 class TVStream:

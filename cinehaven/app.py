@@ -2922,6 +2922,7 @@ class Window(Adw.ApplicationWindow):
 
         self._cast_offset = 0
         self._cast_playing = False
+        self._cast_resume = None
         if self._tv_stream:
             self._tv_stream.stop()
             self._tv_stream = None
@@ -2969,8 +2970,27 @@ class Window(Adw.ApplicationWindow):
                         raise RuntimeError("couldn't prepare the video: " + str(got.get("err", "timed out")))
                     self._cast_offset = ts.start
                     dev.play(got["url"], title=title, mime="application/vnd.apple.mpegurl", start=0)
+                elif dev.kind == "DLNA" and cast.dlna_mp4_needed(info, path):
+                    mp4 = cast.DlnaMP4(path, info)
+                    self._tv_stream = mp4
+
+                    def prog(f):
+                        if self.cast_dev is dev:
+                            GLib.idle_add(lambda: self.cast_sub.set_label(
+                                f"Preparing the video for {dev.name}… {int(f * 100)}%") and False)
+                    if not mp4.ready():
+                        prog(0)
+                    out = mp4.make(prog)
+                    if self.cast_dev is not dev:
+                        return                  # the user picked another TV meanwhile
+                    GLib.idle_add(lambda: self.cast_sub.set_label("Starting on the TV…") and False)
+                    url2 = cast.files.share(out)
+                    dev.play(url2, title=title, mime="video/mp4", start=pos)
+                    self._cast_resume = {"url": url2, "mime": "video/mp4", "title": title, "best": pos}
                 else:
                     dev.play(url, title=title, mime=mime, start=pos)
+                    if dev.kind == "DLNA":
+                        self._cast_resume = {"url": url, "mime": mime, "title": title, "best": pos}
                 GLib.idle_add(done, None)
             except Exception as e:
                 health.log.info("Cast to %s failed: %s", dev.name, e)
@@ -3268,6 +3288,7 @@ class Window(Adw.ApplicationWindow):
                     s = dev.status()
                 except Exception:
                     return
+                self._cast_autoresume(dev, s)
                 off = self._cast_offset
                 if s.get("pos") is not None:
                     s["pos"] += off
@@ -3286,12 +3307,49 @@ class Window(Adw.ApplicationWindow):
             self.seek.set_value(st.get("pos") or 0)
         self.time_lbl.set_label(f"{fmt_time(st.get('pos') or 0)} / {fmt_time(dur)}")
 
+    def _cast_autoresume(self, dev, s):
+        """DLNA TVs (seen on Samsung's The Freestyle) sometimes stop mid-film on their own, e.g. after
+        a Wi-Fi hiccup. Send the film again from just before where it stopped – a few times at most."""
+        r = getattr(self, "_cast_resume", None)
+        if not r or self.cast_dev is not dev:
+            return
+        state, pos, dur = s.get("state"), s.get("pos"), s.get("dur") or self._cast_status.get("dur")
+        if state == "PLAYING":
+            if pos:
+                r["best"] = max(r.get("best") or 0, pos)
+            r["stopped"] = None
+            return
+        if state not in ("STOPPED", "NO_MEDIA_PRESENT"):
+            return                                   # paused or loading – that's fine
+        best = r.get("best") or 0
+        if dur and best > dur - 90:
+            return                                   # the film has ended
+        now = time.time()
+        r["stopped"] = r.get("stopped") or now
+        if now - r["stopped"] < 15 or r.get("tries", 0) >= 5 or r.get("busy"):
+            return
+        r["tries"] = r.get("tries", 0) + 1
+        r["busy"], r["stopped"] = True, None
+        at = max(0, best - 5)
+        health.log.info("Cast: %s stopped by itself at %.0f s – resuming (try %d)", dev.name, best, r["tries"])
+        GLib.idle_add(lambda: self.cast_sub.set_label(
+            f"The TV stopped by itself – picking up again at {fmt_time(at)}… "
+            "(press Stop here to end)") and False)
+        try:
+            dev.play(r["url"], title=r["title"], mime=r["mime"], start=at)
+            GLib.idle_add(lambda: self.cast_sub.set_label("Use the controls here or the phone remote.") and False)
+        except Exception as e:
+            health.log.info("Cast: resuming on %s failed: %s", dev.name, e)
+        finally:
+            r["busy"] = False
+
     def stop_casting(self, resume_here=True):
         dev = self.cast_dev
         if not dev:
             return
         pos = self._cast_status.get("pos")
         self.cast_dev = None
+        self._cast_resume = None
         self.cast_box.set_visible(False)
         self._cast_do(dev.stop)
         if self._tv_stream:
