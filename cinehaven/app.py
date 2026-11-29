@@ -13,7 +13,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango  # noqa: E402
 
 from . import APP_ID, APP_NAME, APP_VERSION, DATA_DIR, DOWNLOAD_DIR  # noqa: E402
-from . import adapt, ai, cast, catalog, mpris, storage, youtube, enhance, fixvideo, health, recommend, remote, safety, skip, translate, websearch  # noqa: E402
+from . import adapt, ai, cast, catalog, mpris, storage, youtube, enhance, fixvideo, health, recommend, remote, safety, skip, sphere, translate, websearch  # noqa: E402
 from .doctor import DownloadDoctor, PlaybackDoctor  # noqa: E402
 from .engine import Engine, fetch, is_video, normalize_magnet  # noqa: E402
 from .player import VideoView  # noqa: E402
@@ -452,6 +452,14 @@ class Window(Adw.ApplicationWindow):
         self.overlay = ov
         self.video = VideoView()
         ov.set_child(self.video)
+        # 360° videos: look around by dragging, arrow keys, +/− to zoom
+        self.sphere = sphere.Sphere(self.video.mpv)
+        self.video.mpv.observe_property("path", lambda _n, p: GLib.idle_add(self._sphere_check, p))
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self._sphere_drag_begin)
+        drag.connect("drag-update", self._sphere_drag_update)
+        self.video.add_controller(drag)
+        self._sphere_drag = None
         for prop in ("audio_delay", "sub_scale"):           # remembered sync / size preferences
             if self.settings.get(prop) is not None:
                 try:
@@ -1293,7 +1301,10 @@ class Window(Adw.ApplicationWindow):
         self._osd(f"🔊 Volume {v:g}%")
         self._show_controls()
 
-    def _on_video_scroll(self, _c, dx, dy):
+    def _on_video_scroll(self, c, dx, dy):
+        if self.sphere.active and dy and c.get_current_event_state() & Gdk.ModifierType.CONTROL_MASK:
+            self.sphere.zoom(1.1 if dy > 0 else 1 / 1.1)       # Ctrl+scroll zooms the 360° view
+            return True
         if dy:
             self.nudge_volume(-2 if dy > 0 else 2)
         elif dx:
@@ -2500,6 +2511,33 @@ class Window(Adw.ApplicationWindow):
         self.set_cursor(Gdk.Cursor.new_from_name("none"))
         return False
 
+    # ── 360° videos ──────────────────────────────────────────────────────
+    def _sphere_check(self, path):
+        """Called whenever mpv opens a new file: switch the look-around view on or off."""
+        try:
+            on = bool(path) and not self.cast_dev and sphere.is_360(path)
+        except Exception:
+            on = False
+        if on:
+            if self.sphere.start():
+                self.video.mpv.show_text("360° video – drag to look around · arrows turn · "
+                                         "+/− zoom · R re-centre · O whole panorama", 6000)
+        else:
+            self.sphere.stop()
+        return False
+
+    def _sphere_drag_begin(self, _g, _x, _y):
+        self._sphere_drag = (0.0, 0.0) if self.sphere.active else None
+
+    def _sphere_drag_update(self, _g, dx, dy):
+        if self._sphere_drag is None or not self.sphere.active:
+            return
+        k = self.sphere.degrees_per_pixel(self.video.get_width())
+        lx, ly = self._sphere_drag
+        # drag the picture: moving the mouse right pulls the scene right (you look left)
+        self.sphere.turn(-(dx - lx) * k, (dy - ly) * k)
+        self._sphere_drag = (dx, dy)
+
     def _on_motion(self, _c, x, y):
         if abs(x - self._last_motion[0]) + abs(y - self._last_motion[1]) > 2:
             self._last_motion = (x, y)
@@ -2540,6 +2578,27 @@ class Window(Adw.ApplicationWindow):
                 return True
             if k in ("Home", "0", "BackSpace", "r"):
                 self._resume_choice(False)
+                return True
+        if self.sphere.active and not ctrl:
+            look = {"Left": (-10, 0), "Right": (10, 0), "Up": (0, 10), "Down": (0, -10)}
+            step = 2 if shift else 1
+            if k in look:
+                self.sphere.turn(look[k][0] * step, look[k][1] * step)
+                return True
+            if k in ("plus", "equal", "KP_Add"):
+                self.sphere.zoom(1 / 1.15)
+                return True
+            if k in ("minus", "KP_Subtract"):
+                self.sphere.zoom(1.15)
+                return True
+            if k in ("r", "R", "Home"):
+                self.sphere.reset()
+                m.show_text("360° view: looking straight ahead")
+                return True
+            if k in ("o", "O"):
+                self.sphere.toggle_flat()
+                m.show_text("Whole panorama – press O to look around again" if self.sphere.flat
+                            else "360° view – drag to look around")
                 return True
         acts = {
             "space": self.toggle_pause, "k": self.toggle_pause, "p": self.toggle_pause,

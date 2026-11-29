@@ -65,7 +65,7 @@ def apply_picture(m, on, out_height=None, level=2):
     h = vp.get("h") or 0
     if not on:
         m.glsl_shaders = []
-        m.vf = ""
+        _denoise(m, False)
         _restore_defaults(m)
         return
     m.scale = "ewa_lanczossharp" if level >= 3 else "spline36"
@@ -73,7 +73,28 @@ def apply_picture(m, on, out_height=None, level=2):
     m.deband = True
     upscale = level >= 2 and h and (out_height or 1080) >= h * 1.3 and h <= 1080 and os.path.exists(SHADER)
     m.glsl_shaders = [SHADER] if upscale else []
-    m.vf = "lavfi=[hqdn3d=1.5:1.5:4:4]" if level >= 2 and h and h <= 576 else ""
+    _denoise(m, bool(level >= 2 and h and h <= 576))
+
+
+def _denoise(m, on):
+    """Add/remove only our own labelled filter, so other filters (e.g. the 360° view) stay."""
+    if _has_denoise(m):
+        try:
+            m.command("vf", "remove", "@denoise")
+        except Exception:
+            pass
+    if on:
+        try:
+            m.command("vf", "add", "@denoise:lavfi=[hqdn3d=1.5:1.5:4:4]")
+        except Exception:
+            pass
+
+
+def _has_denoise(m):
+    try:
+        return any((f or {}).get("label") == "denoise" for f in (m.vf or []))
+    except Exception:
+        return False
 
 
 def describe(m):
@@ -91,7 +112,7 @@ def describe(m):
         pass
     if shaders:
         bits.append(f"AI upscaling {vp.get('w')}×{vp.get('h')}")
-    if m.vf:
+    if _has_denoise(m):
         bits.append("denoise")
     if m.deband:
         bits.append("deband")
