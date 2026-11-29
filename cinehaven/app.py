@@ -3039,40 +3039,51 @@ class Window(Adw.ApplicationWindow):
         self._keep_awake(True, f"Playing on {dev.name}")
         threading.Thread(target=cast.ensure_lan_route, args=(dev.host,), daemon=True).start()
         is_file = not source.startswith(("http://", "https://"))
+        if not is_file:
+            self._vlc_publish(source, pos)
+            return
+        si = self._burn_sub_index(m)
+        self.cast_sub.set_label("Getting the stream ready…")
 
-        def check():
-            why = cast.wifi_too_weak(source) if is_file else None
-            GLib.idle_add(ask, why)
-
-        def ask(why):
-            if self.cast_dev is not dev:
+        def quality(q):
+            def ui():
+                if self.cast_dev is dev:
+                    self.cast_lbl.set_label(f"Playing on {dev.name} (VLC) · {q}")
                 return False
-            if not why:
-                self._vlc_publish(source, pos)
-                return False
-            d = Adw.AlertDialog(
-                heading="Weak Wi-Fi",
-                body=why + "\n\nIt will probably stutter. CineHaven can play a smaller 720p copy "
-                           "instead – it starts in a few seconds and keeps every soundtrack and "
-                           "subtitle. Moving this computer closer to the router helps too.")
-            d.add_response("original", "Play the original")
-            d.add_response("small", "Play a smaller copy")
-            d.set_response_appearance("small", Adw.ResponseAppearance.SUGGESTED)
-            d.set_default_response("small")
-            answered = []
+            GLib.idle_add(ui)
 
-            def resp(_d, r):
-                if answered:
-                    return
-                answered.append(r)
-                if r == "small":
-                    self._vlc_make_small(pos)
-                else:
-                    self._vlc_publish(source, pos)
-            d.connect("response", resp)
-            d.present(self)
-            return False
-        threading.Thread(target=check, daemon=True).start()
+        def work():
+            try:
+                live = cast.LiveTV(source, pos, sub_index=si, on_change=quality)
+            except Exception as e:
+                health.log.info("Cast: live TV stream failed (%s) – sending the file", e)
+                GLib.idle_add(lambda: (self.cast_dev is dev and self._vlc_publish(source, pos)) and False)
+                return
+
+            def go():
+                if self.cast_dev is not dev:
+                    live.stop()
+                    return False
+                dev.live = live
+                self._vlc["live"] = live
+                self._cast_playing = True             # poll the stream's position for the seek bar
+                self._vlc_publish(live, pos, offset=0)
+                return False
+            GLib.idle_add(go)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _burn_sub_index(self, m):
+        """The embedded subtitle track switched on in CineHaven (index among subtitle tracks)."""
+        try:
+            tracks = m.track_list or []
+            sel = next((t for t in tracks if t.get("type") == "sub" and t.get("selected")), None)
+            if not sel or sel.get("external") or sel.get("ff-index") is None:
+                return None
+            subs = sorted(t.get("ff-index") for t in tracks if t.get("type") == "sub"
+                          and not t.get("external") and t.get("ff-index") is not None)
+            return subs.index(sel.get("ff-index"))
+        except Exception:
+            return None
 
     def _stop_tv_copies(self):
         if self._tv_stream:
@@ -3092,11 +3103,18 @@ class Window(Adw.ApplicationWindow):
         v["offset"] = offset
         link = cast.share_tv_link(source, growing=growing)
         dev.play(link)
-        is_file = not source.startswith(("http://", "https://"))
+        live = isinstance(source, cast.LiveTV)
+        is_file = not live and not source.startswith(("http://", "https://"))
         self.cast_small_btn.set_visible(is_file and not v.get("small"))
-        self.cast_sub.set_label(f"In VLC on the Apple TV: Network Stream → {link}. "
-                                "Use the Apple TV remote to pause, skip, and pick subtitles.")
-        mins = int((pos - offset) // 60)
+        if live:
+            self.cast_lbl.set_label(f"Playing on {dev.name} (VLC) · {source.label()}")
+            self.cast_sub.set_label(f"In VLC on the Apple TV: Network Stream → {link}. The picture "
+                                    "quality adjusts itself to the Wi-Fi. Pause with the Apple TV "
+                                    "remote; skip with the bar here.")
+        else:
+            self.cast_sub.set_label(f"In VLC on the Apple TV: Network Stream → {link}. "
+                                    "Use the Apple TV remote to pause, skip, and pick subtitles.")
+        mins = 0 if live else int((pos - offset) // 60)
         if switched:
             body = (f"The smaller copy is ready and starts about {fmt_time(offset)} into the film.\n\n"
                     "On the Apple TV, press Back in VLC, then pick the same address again:\n\n"
@@ -3106,6 +3124,10 @@ class Window(Adw.ApplicationWindow):
             resume = ""
             if offset:
                 resume = f"\n\nThis copy starts {fmt_time(offset)} into the film."
+            elif live:
+                resume = (f"\n\nIt starts where you are ({fmt_time(pos)}). If the Wi-Fi gets weak, "
+                          "the picture gets lighter by itself instead of stopping, and sharper again "
+                          "when it recovers. Skip from the bar in CineHaven.")
             elif mins >= 2:
                 resume = (f"\n\nYou were {mins} min in – in VLC, click the remote and swipe "
                           "to get back there.")
@@ -3115,7 +3137,8 @@ class Window(Adw.ApplicationWindow):
                     "3. Pick this address from the list, or type it the first time:\n\n"
                     f"{link}\n\n"
                     "This one address always plays whatever CineHaven is sending, so next time just "
-                    "pick it from VLC's list. Subtitles and soundtracks: swipe down while it plays.\n\n"
+                    "pick it from VLC's list." + ("" if live else " Subtitles and soundtracks: swipe down "
+                                                   "while it plays.") + "\n\n"
                     "Keep this computer on and on Wi-Fi while you watch – it won't go to sleep, "
                     "even with the lid shut." + resume)
             heading = f"Watch on {dev.name}"

@@ -140,6 +140,9 @@ class _Files(BaseHTTPRequestHandler):
     def _serve(self, head):
         url_path = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
         path = self.server.shared.get(url_path)
+        if isinstance(path, LiveTV):
+            path.serve(self, head)
+            return
         if isinstance(path, str) and path.startswith(("http://", "https://")):
             self.send_response(302)                 # the fixed TV link points at an online stream
             self.send_header("Location", path)
@@ -412,6 +415,290 @@ def _space_for(nbytes, near):
     return None
 
 
+class LiveTV:
+    """One endless stream for a TV app (VLC) that repairs itself.
+
+    The film is sent as MPEG-TS, which can be cut and restarted mid-stream. CineHaven watches how
+    fast the TV takes it: if the TV falls behind (weak Wi-Fi), the stream restarts at the exact
+    same moment in a lighter quality; when the TV has room to spare, it steps back up. Nothing
+    has to be pressed on the TV. Seeking is done from CineHaven.
+    """
+    LADDER = [  # name, max height, video kbit/s (None = original picture, untouched)
+        ("Original", None, None),
+        ("1080p", 1080, 6000),
+        ("720p", 720, 2500),
+        ("480p", 480, 900),
+        ("360p", 360, 500),
+    ]
+
+    def __init__(self, path, start=0, sub_index=None, on_change=None):
+        from . import fixvideo
+        self.path = path
+        self.tools, self.info = fixvideo.tools_for(path)
+        fmt = (self.info or {}).get("format") or {}
+        self.duration = float(fmt.get("duration") or 0)
+        streams = (self.info or {}).get("streams", [])
+        v = next((st for st in streams if st.get("codec_type") == "video"
+                  and not (st.get("disposition") or {}).get("attached_pic")), None) or {}
+        self.height = int(v.get("height") or 1080)
+        self.copy_ok = v.get("codec_name") in ("h264", "hevc", "mpeg2video")
+        self.film_kbps = (film_mbps(path, self.info) or 8) * 1000
+        self.sub_index = sub_index           # burn this subtitle track into the picture
+        self.on_change = on_change           # callback(text) when quality changes
+        self.media = float(start or 0)       # film time sent so far
+        self.t_base = 0.0                    # stream timestamps keep rising across restarts
+        self.rung = self._first_rung()
+        self.proc = None
+        self.client = None
+        self.history = []                    # (wall, media)
+        self.good_since = None
+        self.started = None
+        self.lock = threading.Lock()
+        self.wanted = None                   # seek request from CineHaven
+        self.stopped = False
+        self.lowered = 0
+        self._sock = None
+        self._written = 0
+        self._bytemap = []
+        self._switch = False
+
+    # -- quality choice -------------------------------------------------------------------
+    def rungs(self):
+        out = []
+        for i, (name, h, kbps) in enumerate(self.LADDER):
+            if kbps is None:
+                if self.copy_ok and self.sub_index is None:
+                    out.append(i)
+            elif h < self.height or (kbps * 1.3 < self.film_kbps):
+                out.append(i)
+        return out or [len(self.LADDER) - 1]
+
+    def kbps(self, i):
+        return self.LADDER[i][2] or self.film_kbps
+
+    def _first_rung(self):
+        q = wifi_quality()
+        rs = self.rungs()
+        if not q:
+            return rs[0]                                  # wired: start with the best
+        budget = (q.get("rate") or 20) * 1000 * 0.3
+        if (q.get("signal") or -50) <= -78:
+            budget = min(budget, 2000)
+        for i in rs:
+            if self.kbps(i) + 200 <= budget:
+                return i
+        return rs[-1]
+
+    def label(self):
+        return self.LADDER[self.rung][0]
+
+    # -- streaming ------------------------------------------------------------------------
+    def _cmd(self, at):
+        name, h, kbps = self.LADDER[self.rung]
+        cmd = [self.tools[0], "-hide_banner", "-nostdin", "-loglevel", "error", "-ss", f"{at:.3f}",
+               "-i", self.path, "-map", "0:v:0", "-map", "0:a:0?"]
+        if kbps is None:
+            cmd += ["-c:v", "copy"]
+        else:
+            vf = [f"scale=w=-2:h='min({h},ih)'"]
+            if self.sub_index is not None:
+                p = self.path.replace("\\", "/").replace(":", "\\:").replace("'", "'\\''")
+                vf.insert(0, f"setpts=PTS+{at:.3f}/TB,subtitles='{p}':si={int(self.sub_index)},setpts=PTS-STARTPTS")
+            cmd += ["-vf", ",".join(vf), "-c:v", "libx264", "-preset", "veryfast",
+                    "-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.4)}k", "-bufsize", f"{kbps * 2}k",
+                    "-pix_fmt", "yuv420p", "-g", "48"]
+        cmd += ["-c:a", "aac", "-b:a", "160k" if (kbps or 9999) > 1000 else "96k", "-ac", "2",
+                "-output_ts_offset", f"{self.t_base:.3f}", "-progress", "pipe:2", "-nostats",
+                "-f", "mpegts", "-mpegts_flags", "+resend_headers", "pipe:1"]
+        return cmd
+
+    def _kill(self):
+        p, self.proc = self.proc, None
+        if p and p.poll() is None:
+            p.kill()
+            try:
+                p.wait(3)
+            except Exception:
+                pass
+
+    def serve(self, handler, head=False):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "video/mp2t")
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.close_connection = True
+        if head:
+            return
+        me = object()
+        with self.lock:
+            self.client = me                  # a new connection from the TV takes over
+        self.started = self.started or time.time()
+        self.history = []
+        sock = handler.connection
+        try:                                  # keep little in flight, so a switch reaches the TV fast
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 384 * 1024)
+        except OSError:
+            pass
+        self._sock = sock
+        self._written = 0
+        self._bytemap = []                    # (bytes written so far, film time they reach)
+        while not self.stopped and self.client is me:
+            at = self.wanted if self.wanted is not None else self.media
+            self.wanted = None
+            seg_start = at
+            seg_base = self.t_base
+            with self.lock:
+                self._kill()
+                self.proc = proc = __import__("subprocess").Popen(
+                    self._cmd(at), stdout=__import__("subprocess").PIPE,
+                    stderr=__import__("subprocess").PIPE, bufsize=0)
+            log.info("TV stream: %s from %.0fs", self.label(), at)
+            if self.on_change:
+                self.on_change(self.label())
+
+            def progress(proc=proc, seg_start=seg_start, seg_base=seg_base):
+                for line in proc.stderr:
+                    m = re.match(rb"out_time_us=(\d+)", line)
+                    if m and self.proc is proc:
+                        t = int(m.group(1)) / 1e6 - seg_base
+                        if t >= 0:
+                            self.media = seg_start + t
+            threading.Thread(target=progress, daemon=True).start()
+            self._switch = False
+
+            def watch(proc=proc):                 # runs even while sending is stuck
+                while self.proc is proc and proc.poll() is None and not self.stopped:
+                    time.sleep(1)
+                    if self.wanted is not None or self._adapt():
+                        self._switch = True
+                        with self.lock:
+                            if self.proc is proc:
+                                proc.kill()
+                        return
+            threading.Thread(target=watch, daemon=True).start()
+            restart = False
+            try:
+                while True:
+                    chunk = proc.stdout.read(188 * 350)
+                    if not chunk:
+                        restart = self._switch
+                        break
+                    handler.wfile.write(chunk)
+                    self._written += len(chunk)
+                    self._bytemap.append((self._written, self.media))
+                    if len(self._bytemap) > 4000:
+                        del self._bytemap[:1000]
+                    if self.client is not me or self.stopped:
+                        break
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                break
+            finally:
+                with self.lock:                   # stop its progress reports before reading them
+                    if self.proc is proc:
+                        self._kill()
+                if self._bytemap:
+                    self.media = max(seg_start, self._bytemap[-1][1] - 0.3)
+                self.t_base = seg_base + max(0.0, self.media - seg_start) + 0.5
+            if not restart:
+                break                          # end of the film, or the TV went away
+        with self.lock:
+            if self.client is me:
+                self._kill()
+
+    # -- self-repair ----------------------------------------------------------------------
+    def delivered(self):
+        """Film time the TV has actually received (sent minus what's still queued on our side)."""
+        import fcntl
+        import struct
+        import termios
+        if not self._bytemap:
+            return self.media
+        queued = 0
+        try:
+            queued = struct.unpack("i", fcntl.ioctl(self._sock.fileno(), termios.TIOCOUTQ,
+                                                    b"\0\0\0\0"))[0]
+        except Exception:
+            pass
+        got = self._written - queued
+        t = self._bytemap[0][1]
+        for b, m in self._bytemap:            # newest entry at or below what arrived
+            if b > got:
+                break
+            t = m
+        return t
+
+    def _adapt(self):
+        """-> True to restart at another quality. Called often while streaming."""
+        now = time.time()
+        if self.history and now - self.history[-1][0] < 0.5:
+            return False
+        self.history.append((now, self.delivered()))
+        while self.history and now - self.history[0][0] > 20:
+            self.history.pop(0)
+        if not self.history or now - self.history[0][0] < 15:
+            return False
+        rate = (self.media - self.history[0][1]) / (now - self.history[0][0])
+        rs = self.rungs()
+        pos = rs.index(self.rung) if self.rung in rs else len(rs) - 1
+        if rate < 0.9 and pos < len(rs) - 1:          # the TV is starving: lighter, right now
+            self.rung = rs[pos + 1]
+            self.lowered += 1
+            self.good_since = None
+            self.history = []
+            return True
+        if rate >= 0.97:
+            self.good_since = self.good_since or now
+            wait = 180 * (1 + min(self.lowered, 3))     # be patient after it had to step down
+            if pos > 0 and now - self.good_since > wait and self._room_for(self.kbps(rs[pos - 1])):
+                self.rung = rs[pos - 1]
+                self.good_since = None
+                self.history = []
+                return True
+        else:
+            self.good_since = None
+        return False
+
+    def _room_for(self, kbps):
+        """Is the network clearly fast enough for `kbps`? (from the kernel's TCP estimate)"""
+        import subprocess
+        try:
+            out = subprocess.run(["ss", "-tni", "state", "established"], capture_output=True,
+                                 text=True, timeout=3).stdout
+        except Exception:
+            return False
+        port = str(tv_link.httpd.server_address[1]) if tv_link.httpd else ""
+        best = 0
+        blocks = out.split("\n")
+        for i, line in enumerate(blocks):
+            if f":{port} " in line and i + 1 < len(blocks):
+                m = re.search(r"delivery_rate (\d+)bps", blocks[i + 1])
+                if m and "app_limited" not in blocks[i + 1]:
+                    best = max(best, int(m.group(1)) / 1000)
+        q = wifi_quality()
+        link = (q.get("rate") or 0) * 1000 * 0.35 if q else 0
+        return max(best, link) > kbps * 1.6
+
+    # -- control from CineHaven -------------------------------------------------------------
+    def seek(self, secs):
+        self.wanted = max(0.0, min(float(secs), (self.duration or 1e9) - 5))
+        self.media = self.wanted
+        self.started = time.time()
+
+    def position(self):
+        """Where the TV roughly is: what it has received, minus what VLC keeps in hand."""
+        try:
+            return max(0.0, self.delivered() - 3)
+        except Exception:
+            return max(0.0, self.media - 8)
+
+    def stop(self):
+        self.stopped = True
+        with self.lock:
+            self.client = None
+            self._kill()
+
+
 class SmallCopy:
     """A 720p copy of a film from `start` seconds on, made while the TV already plays it.
     Matroska keeps every audio track and subtitle, and VLC plays it as it grows."""
@@ -522,6 +809,8 @@ class AppleTVApp:
     def __repr__(self):
         return f"<AppleTVApp {self.name} {self.host}>"
 
+    live = None                         # a LiveTV when the self-repairing stream is used
+
     def play(self, url, title="Video", mime="video/mp4", start=0, subtitle=None):
         self.url = url
 
@@ -532,15 +821,21 @@ class AppleTVApp:
         pass
 
     def seek(self, secs):
-        pass
+        if self.live:
+            self.live.seek(secs)
 
     def volume(self, pct):
         pass
 
     def status(self):
+        if self.live:
+            return {"state": "PLAYING", "pos": self.live.position(), "dur": self.live.duration or None}
         return {}
 
     def stop(self):
+        if self.live:
+            self.live.stop()
+            self.live = None
         if tv_link.httpd:
             tv_link.httpd.shared.clear()
             tv_link.httpd.growing.clear()
