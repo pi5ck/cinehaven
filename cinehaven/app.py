@@ -3322,8 +3322,8 @@ class Window(Adw.ApplicationWindow):
         if state not in ("STOPPED", "NO_MEDIA_PRESENT"):
             return                                   # paused or loading – that's fine
         best = r.get("best") or 0
-        if dur and best > dur - 90:
-            return                                   # the film has ended
+        if dur and best > dur - max(300, dur * 0.04):
+            return                                   # the film has ended (or it's the credits)
         now = time.time()
         r["stopped"] = r.get("stopped") or now
         if now - r["stopped"] < 15 or r.get("tries", 0) >= 5 or r.get("busy"):
