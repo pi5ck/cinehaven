@@ -528,7 +528,12 @@ def discover(timeout=4):
 
         def remove_service(self, *a):
             pass
-    zc = Zeroconf()
+    try:          # only the home network: VPN tunnels (WireGuard) reject multicast with ENOKEY
+        from .cast import lan_ip
+        ip = lan_ip()
+        zc = Zeroconf(interfaces=[ip]) if not ip.startswith("127.") else Zeroconf()
+    except Exception:
+        zc = Zeroconf()
     try:
         ServiceBrowser(zc, "_airplay._tcp.local.", Listener())
         time.sleep(timeout)

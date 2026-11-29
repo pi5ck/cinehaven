@@ -6,6 +6,7 @@
   and control (SOAP) are plain HTTP.
 """
 import html
+import json
 import mimetypes
 import os
 import re
@@ -13,6 +14,7 @@ import secrets
 import socket
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -337,13 +339,38 @@ def _discover_dlna(timeout=4):
         log.info("Cast: DLNA discovery failed: %s", e)
     finally:
         s.close()
-    out = []
+    out, blocked = [], {}
     for loc in locations:
         try:
             out.append(_dlna_device(loc))
+        except urllib.error.HTTPError as e:
+            host = urllib.parse.urlparse(loc).hostname
+            if e.code in (401, 403) and host and host not in blocked:
+                blocked[host] = BlockedTV(_tv_name(host) or f"TV at {host}", host, loc)
+            log.info("Cast: %s refused this computer (HTTP %s)", loc, e.code)
         except Exception as e:
             log.info("Cast: couldn't read %s: %s", loc, e)
-    return [d for d in out if d]
+    return [d for d in out if d] + list(blocked.values())
+
+
+class BlockedTV(Device):
+    """A TV that answered but refuses this computer until it is allowed on the TV itself."""
+    kind = "DLNA"
+    blocked = True
+
+    def __init__(self, name, host, location):
+        super().__init__(name)
+        self.host, self.location = host, location
+
+
+def _tv_name(host):
+    """Samsung TVs tell their name on :8001 even while DLNA is locked."""
+    try:
+        with urllib.request.urlopen(f"http://{host}:8001/api/v2/", timeout=3) as r:
+            d = json.loads(r.read().decode()).get("device", {})
+        return d.get("name") or None
+    except Exception:
+        return None
 
 
 def _dlna_device(location):

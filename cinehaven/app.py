@@ -2763,8 +2763,12 @@ class Window(Adw.ApplicationWindow):
             status.set_label("Pick a TV:")
             for d in devs:
                 b = Gtk.Button(css_classes=["flat"])
-                b.set_child(Gtk.Label(label=f"📺  {d.name}  ·  {d.kind}", xalign=0))
-                b.connect("clicked", lambda _b, d=d: (pop.popdown(), self.start_casting(d)))
+                if getattr(d, "blocked", False):
+                    b.set_child(Gtk.Label(label=f"🔒  {d.name}  ·  needs permission on the TV", xalign=0))
+                    b.connect("clicked", lambda _b, d=d: (pop.popdown(), self._cast_blocked_help(d)))
+                else:
+                    b.set_child(Gtk.Label(label=f"📺  {d.name}  ·  {d.kind}", xalign=0))
+                    b.connect("clicked", lambda _b, d=d: (pop.popdown(), self.start_casting(d)))
                 lst.append(b)
             return False
         threading.Thread(target=lambda: GLib.idle_add(found, cast.discover(5)), daemon=True).start()
@@ -2883,6 +2887,19 @@ class Window(Adw.ApplicationWindow):
     def _cast_seek(self, pos):
         """Seek on the TV (positions there start where a prepared copy began)."""
         self.cast_dev.seek(max(0, pos - self._cast_offset))
+
+    def _cast_blocked_help(self, dev):
+        """The TV answered but has this computer on its 'deny' list (Samsung does this)."""
+        body = (f"{dev.name} can see CineHaven but isn't letting this computer play on it yet.\n\n"
+                "On the TV, with its remote:\n"
+                "1. Settings → General → External Device Manager → Device Connection Manager.\n"
+                "2. Open Device List, find this computer and set it to Allow "
+                "(or delete it, so the TV asks again next time).\n"
+                "3. Set Access Notification to “First Time Only”.\n\n"
+                "Then press the TV button in CineHaven again. If the TV shows a question, choose Allow.")
+        d = Adw.AlertDialog(heading=f"Allow this computer on {dev.name}", body=body)
+        d.add_response("ok", "OK")
+        d.present(self)
 
     def _cast_failed(self, dev, err):
         msg = str(err)
